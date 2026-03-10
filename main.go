@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -13,11 +14,14 @@ import (
 )
 
 type Server struct {
-	Name  string `json:"name"`
-	IP    string `json:"ip"`
-	Color string `json:"color"`
-	User  string `json:"user,omitempty"`
-	Port  int    `json:"port,omitempty"`
+	Name             string `json:"name"`
+	IP               string `json:"ip"`
+	Color            string `json:"color"`
+	User             string `json:"user,omitempty"`
+	Port             int    `json:"port,omitempty"`
+	BackupRemotePath string `json:"backup_remote_path,omitempty"`
+	BackupLocalDir   string `json:"backup_local_dir,omitempty"`
+	BackupName       string `json:"backup_name,omitempty"`
 }
 
 func (s Server) SSHUser() string {
@@ -216,6 +220,64 @@ func cmdRemove(servers []Server, name string) {
 	fmt.Printf("Removed server %q.\n", name)
 }
 
+func cmdBackup(servers []Server) {
+	home, _ := os.UserHomeDir()
+	dropboxBackup := home + "/Dropbox/backup"
+
+	hasBackup := false
+	for _, s := range servers {
+		if s.BackupRemotePath == "" || s.BackupLocalDir == "" || s.BackupName == "" {
+			continue
+		}
+		hasBackup = true
+		fmt.Printf("Backing up %s...\n", s.Name)
+
+		localDir := os.ExpandEnv(s.BackupLocalDir)
+		remotePath := fmt.Sprintf("%s@%s:%s", s.SSHUser(), s.IP, s.BackupRemotePath)
+		scpArgs := []string{remotePath, localDir + "/"}
+		if s.SSHPort() != 22 {
+			scpArgs = append([]string{"-P", fmt.Sprintf("%d", s.SSHPort())}, scpArgs...)
+		}
+
+		cmd := exec.Command("scp", scpArgs...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Printf("  scp failed for %s: %v\n", s.Name, err)
+			continue
+		}
+
+		// Copy to Dropbox backup
+		srcFile := localDir + "/" + filepath.Base(s.BackupRemotePath)
+		dstFile := dropboxBackup + "/" + s.BackupName
+		if err := copyFile(srcFile, dstFile); err != nil {
+			fmt.Printf("  copy to Dropbox failed for %s: %v\n", s.Name, err)
+			continue
+		}
+		fmt.Printf("  %s done\n", s.Name)
+	}
+
+	// Backup hop config itself
+	fmt.Println("Backing up hop config...")
+	if err := copyFile(configPath(), dropboxBackup+"/servers.json"); err != nil {
+		fmt.Printf("  hop config backup failed: %v\n", err)
+	} else {
+		fmt.Println("  hop config done")
+	}
+
+	if !hasBackup {
+		fmt.Println("No servers have backup configured. Add backup_remote_path, backup_local_dir, and backup_name to server config.")
+	}
+}
+
+func copyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0644)
+}
+
 func cmdCompletion(shell string) {
 	switch shell {
 	case "bash":
@@ -223,7 +285,7 @@ func cmdCompletion(shell string) {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local servers
     servers=$(hop --list-names 2>/dev/null)
-    COMPREPLY=($(compgen -W "add rm completion ${servers}" -- "$cur"))
+    COMPREPLY=($(compgen -W "add rm backup completion ${servers}" -- "$cur"))
 }
 complete -F _hop_completions hop
 `)
@@ -232,7 +294,7 @@ complete -F _hop_completions hop
 _hop() {
     local -a servers
     servers=(${(f)"$(hop --list-names 2>/dev/null)"})
-    _arguments '1:command:(add rm completion '"${servers[@]}"')'
+    _arguments '1:command:(add rm backup completion '"${servers[@]}"')'
 }
 _hop
 `)
@@ -261,6 +323,7 @@ Usage:
   hop <name>                 Connect directly to a server by name
   hop add                    Add a new server interactively
   hop rm <name>              Remove a server
+  hop backup                 Backup all configured servers
   hop completion bash|zsh    Print shell completion script
   hop --help                 Show this help
 
@@ -269,6 +332,9 @@ Config: ~/.config/hop/servers.json
 			return
 		case "add":
 			cmdAdd(servers)
+			return
+		case "backup":
+			cmdBackup(servers)
 			return
 		case "rm":
 			if len(args) < 2 {
