@@ -3,43 +3,306 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 type Server struct {
 	Name  string `json:"name"`
 	IP    string `json:"ip"`
 	Color string `json:"color"`
+	User  string `json:"user,omitempty"`
+	Port  int    `json:"port,omitempty"`
+}
+
+func (s Server) SSHUser() string {
+	if s.User != "" {
+		return s.User
+	}
+	return "root"
+}
+
+func (s Server) SSHPort() int {
+	if s.Port != 0 {
+		return s.Port
+	}
+	return 22
+}
+
+var colorCodes = map[string]string{
+	"black":   "\033[30m",
+	"red":     "\033[31m",
+	"green":   "\033[32m",
+	"yellow":  "\033[33m",
+	"blue":    "\033[34m",
+	"pink":    "\033[35m",
+	"magenta": "\033[35m",
+	"cyan":    "\033[36m",
+	"white":   "\033[37m",
+	"orange":  "\033[38;5;208m",
+}
+
+const reset = "\033[0m"
+
+func configPath() string {
+	home, _ := os.UserHomeDir()
+	return home + "/.config/hop/servers.json"
+}
+
+func historyPath() string {
+	home, _ := os.UserHomeDir()
+	return home + "/.config/hop/history"
+}
+
+func loadServers() ([]Server, error) {
+	data, err := os.ReadFile(configPath())
+	if err != nil {
+		return nil, err
+	}
+	var servers []Server
+	err = json.Unmarshal(data, &servers)
+	return servers, err
+}
+
+func saveServers(servers []Server) error {
+	data, err := json.MarshalIndent(servers, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(configPath(), data, 0644)
+}
+
+func loadHistory() []string {
+	data, _ := os.ReadFile(historyPath())
+	if len(data) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+func recordHistory(name string) {
+	history := loadHistory()
+	// Remove existing entry and prepend
+	var updated []string
+	updated = append(updated, name)
+	for _, h := range history {
+		if h != name {
+			updated = append(updated, h)
+		}
+	}
+	// Keep last 100 entries
+	if len(updated) > 100 {
+		updated = updated[:100]
+	}
+	os.WriteFile(historyPath(), []byte(strings.Join(updated, "\n")+"\n"), 0644)
+}
+
+func sortByHistory(servers []Server) []Server {
+	history := loadHistory()
+	rank := make(map[string]int)
+	for i, h := range history {
+		rank[h] = len(history) - i // higher = more recent
+	}
+	sorted := make([]Server, len(servers))
+	copy(sorted, servers)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return rank[sorted[i].Name] > rank[sorted[j].Name]
+	})
+	return sorted
+}
+
+func pingServer(ip string) bool {
+	conn, err := net.DialTimeout("tcp", ip+":22", 1*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+func pingAll(servers []Server) map[string]bool {
+	results := make(map[string]bool)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		wg.Add(1)
+		go func(ip, name string) {
+			defer wg.Done()
+			up := pingServer(ip)
+			mu.Lock()
+			results[name] = up
+			mu.Unlock()
+		}(s.IP, s.Name)
+	}
+	wg.Wait()
+	return results
+}
+
+func connectServer(s Server) {
+	sshTarget := fmt.Sprintf("%s@%s", s.SSHUser(), s.IP)
+	sshArgs := []string{sshTarget}
+	if s.SSHPort() != 22 {
+		sshArgs = []string{"-p", fmt.Sprintf("%d", s.SSHPort()), sshTarget}
+	}
+	tmuxCmd := fmt.Sprintf("tmux set -p window-style fg=%s && ssh %s", s.Color, strings.Join(sshArgs, " "))
+
+	recordHistory(s.Name)
+
+	if os.Getenv("TMUX") == "" {
+		exec.Command("tmux", "new-session", "-s", s.Name, tmuxCmd).Run()
+	} else {
+		exec.Command("tmux", "new-window", "-n", s.Name, tmuxCmd).Run()
+	}
+}
+
+func findServer(servers []Server, name string) (Server, bool) {
+	for _, s := range servers {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return Server{}, false
+}
+
+func cmdAdd(servers []Server) {
+	var s Server
+	fmt.Print("Name: ")
+	fmt.Scanln(&s.Name)
+	fmt.Print("IP: ")
+	fmt.Scanln(&s.IP)
+	fmt.Print("Color (e.g. red, green, blue, orange): ")
+	fmt.Scanln(&s.Color)
+	fmt.Print("SSH user (default: root): ")
+	fmt.Scanln(&s.User)
+	fmt.Print("SSH port (default: 22): ")
+	fmt.Scanln(&s.Port)
+
+	if s.Name == "" || s.IP == "" {
+		fmt.Println("Name and IP are required.")
+		return
+	}
+
+	servers = append(servers, s)
+	if err := saveServers(servers); err != nil {
+		fmt.Println("Error saving config:", err)
+		return
+	}
+	fmt.Printf("Added server %q.\n", s.Name)
+}
+
+func cmdRemove(servers []Server, name string) {
+	var updated []Server
+	found := false
+	for _, s := range servers {
+		if s.Name == name {
+			found = true
+			continue
+		}
+		updated = append(updated, s)
+	}
+	if !found {
+		fmt.Printf("Server %q not found.\n", name)
+		return
+	}
+	if err := saveServers(updated); err != nil {
+		fmt.Println("Error saving config:", err)
+		return
+	}
+	fmt.Printf("Removed server %q.\n", name)
+}
+
+func cmdCompletion(shell string) {
+	switch shell {
+	case "bash":
+		fmt.Print(`_hop_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local servers
+    servers=$(hop --list-names 2>/dev/null)
+    COMPREPLY=($(compgen -W "add rm completion ${servers}" -- "$cur"))
+}
+complete -F _hop_completions hop
+`)
+	case "zsh":
+		fmt.Print(`#compdef hop
+_hop() {
+    local -a servers
+    servers=(${(f)"$(hop --list-names 2>/dev/null)"})
+    _arguments '1:command:(add rm completion '"${servers[@]}"')'
+}
+_hop
+`)
+	default:
+		fmt.Println("Usage: hop completion bash|zsh")
+	}
 }
 
 func main() {
-	// 1. Load Config
-	home, _ := os.UserHomeDir()
-	data, err := os.ReadFile(home + "/.config/hop/servers.json")
+	servers, err := loadServers()
 	if err != nil {
 		fmt.Println("Error reading config:", err)
 		return
 	}
 
-	var servers []Server
-	json.Unmarshal(data, &servers)
+	args := os.Args[1:]
 
-	// 2. Prepare FZF input with colored indicators and IP
-	colorCodes := map[string]string{
-		"black":   "\033[30m",
-		"red":     "\033[31m",
-		"green":   "\033[32m",
-		"yellow":  "\033[33m",
-		"blue":    "\033[34m",
-		"pink":    "\033[35m",
-		"magenta": "\033[35m",
-		"cyan":    "\033[36m",
-		"white":   "\033[37m",
-		"orange":  "\033[38;5;208m",
+	// Handle subcommands
+	if len(args) > 0 {
+		switch args[0] {
+		case "-h", "--help", "help":
+			fmt.Print(`hop - SSH server hopper with tmux integration
+
+Usage:
+  hop                        Interactive server selection (fzf popup)
+  hop <name>                 Connect directly to a server by name
+  hop add                    Add a new server interactively
+  hop rm <name>              Remove a server
+  hop completion bash|zsh    Print shell completion script
+  hop --help                 Show this help
+
+Config: ~/.config/hop/servers.json
+`)
+			return
+		case "add":
+			cmdAdd(servers)
+			return
+		case "rm":
+			if len(args) < 2 {
+				fmt.Println("Usage: hop rm <server-name>")
+				return
+			}
+			cmdRemove(servers, args[1])
+			return
+		case "completion":
+			shell := "bash"
+			if len(args) > 1 {
+				shell = args[1]
+			}
+			cmdCompletion(shell)
+			return
+		case "--list-names":
+			for _, s := range servers {
+				fmt.Println(s.Name)
+			}
+			return
+		default:
+			// Direct connect: hop <server-name>
+			if s, ok := findServer(servers, args[0]); ok {
+				connectServer(s)
+				return
+			}
+			fmt.Printf("Unknown server or command: %q\n", args[0])
+			return
+		}
 	}
-	reset := "\033[0m"
+
+	// Interactive mode: sort by history, ping, and show fzf
+	servers = sortByHistory(servers)
+	status := pingAll(servers)
 
 	maxLen := 0
 	for _, s := range servers {
@@ -51,37 +314,29 @@ func main() {
 	var lines []string
 	for _, s := range servers {
 		code := colorCodes[s.Color]
-		lines = append(lines, fmt.Sprintf("%s██%s %-*s  %s", code, reset, maxLen, s.Name, s.IP))
+		indicator := "\033[32m●\033[0m" // green dot
+		if !status[s.Name] {
+			indicator = "\033[31m●\033[0m" // red dot
+		}
+		lines = append(lines, fmt.Sprintf("%s %s██%s %-*s  %s", indicator, code, reset, maxLen, s.Name, s.IP))
 	}
 
-	// 3. Run FZF
-	cmd := exec.Command("fzf-tmux", "-p", "50%,40%", "--", "--ansi", "--reverse", "--header=🐇 Select Server")
+	cmd := exec.Command("fzf-tmux", "-p", "50%,40%", "--", "--ansi", "--reverse", "--multi", "--header=🐇 Select Server(s)")
 	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n"))
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return // User likely pressed ESC
+		return
 	}
 
-	// 4. Find selected server by matching name in output
-	selected := strings.TrimSpace(string(out))
-	var choice Server
-	for _, s := range servers {
-		if strings.Contains(selected, s.Name) {
-			choice = s
-			break
+	// Handle multi-select: each line is a selection
+	selections := strings.Split(strings.TrimSpace(string(out)), "\n")
+	for _, selected := range selections {
+		for _, s := range servers {
+			if strings.Contains(selected, s.Name) {
+				connectServer(s)
+				break
+			}
 		}
-	}
-
-	// 5. Execute Tmux Logic
-	// We create a new session if one doesn't exist, or a new window if it does.
-	tmuxCmd := fmt.Sprintf("tmux set -p window-style fg=%s && ssh root@%s", choice.Color, choice.IP)
-
-	if os.Getenv("TMUX") == "" {
-		// Outside tmux: Create a new session named after the server
-		exec.Command("tmux", "new-session", "-s", choice.Name, tmuxCmd).Run()
-	} else {
-		// Inside tmux: Create a new window
-		exec.Command("tmux", "new-window", "-n", choice.Name, tmuxCmd).Run()
 	}
 }
