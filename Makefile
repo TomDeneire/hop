@@ -1,6 +1,9 @@
 BINARY_NAME=hop
 INSTALL_DIR=$(HOME)/bin
 
+run:
+	go run main.go
+
 build:
 	go build -o $(BINARY_NAME) main.go
 
