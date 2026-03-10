@@ -33,7 +33,7 @@ func main() {
 	}
 
 	// 3. Run FZF
-	cmd := exec.Command("fzf", "--height=10%", "--reverse", "--header=Select Server")
+	cmd := exec.Command("fzf-tmux", "-p", "40%,30%", "--", "--reverse", "--header=🐇 Select Server")
 	cmd.Stdin = strings.NewReader(strings.Join(names, "\n"))
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
