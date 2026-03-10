@@ -26,27 +26,48 @@ func main() {
 	var servers []Server
 	json.Unmarshal(data, &servers)
 
-	// 2. Prepare FZF input
-	var names []string
+	// 2. Prepare FZF input with colored indicators and IP
+	colorCodes := map[string]string{
+		"black":   "\033[30m",
+		"red":     "\033[31m",
+		"green":   "\033[32m",
+		"yellow":  "\033[33m",
+		"blue":    "\033[34m",
+		"pink":    "\033[35m",
+		"magenta": "\033[35m",
+		"cyan":    "\033[36m",
+		"white":   "\033[37m",
+		"orange":  "\033[38;5;208m",
+	}
+	reset := "\033[0m"
+
+	maxLen := 0
 	for _, s := range servers {
-		names = append(names, s.Name)
+		if len(s.Name) > maxLen {
+			maxLen = len(s.Name)
+		}
+	}
+
+	var lines []string
+	for _, s := range servers {
+		code := colorCodes[s.Color]
+		lines = append(lines, fmt.Sprintf("%s██%s %-*s  %s", code, reset, maxLen, s.Name, s.IP))
 	}
 
 	// 3. Run FZF
-	cmd := exec.Command("fzf-tmux", "-p", "40%,30%", "--", "--reverse", "--header=🐇 Select Server")
-	cmd.Stdin = strings.NewReader(strings.Join(names, "\n"))
+	cmd := exec.Command("fzf-tmux", "-p", "50%,40%", "--", "--ansi", "--reverse", "--header=🐇 Select Server")
+	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n"))
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
 		return // User likely pressed ESC
 	}
 
-	selectedName := strings.TrimSpace(string(out))
-
-	// 4. Find the selected server object
+	// 4. Find selected server by matching name in output
+	selected := strings.TrimSpace(string(out))
 	var choice Server
 	for _, s := range servers {
-		if s.Name == selectedName {
+		if strings.Contains(selected, s.Name) {
 			choice = s
 			break
 		}
