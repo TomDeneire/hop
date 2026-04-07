@@ -239,11 +239,22 @@ func cmdBackup(servers []Server) {
 			scpArgs = append([]string{"-P", fmt.Sprintf("%d", s.SSHPort())}, scpArgs...)
 		}
 
-		cmd := exec.Command("scp", scpArgs...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			fmt.Printf("  scp failed for %s: %v\n", s.Name, err)
+		var scpErr error
+		for attempt := 1; attempt <= 3; attempt++ {
+			cmd := exec.Command("scp", scpArgs...)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			scpErr = cmd.Run()
+			if scpErr == nil {
+				break
+			}
+			if attempt < 3 {
+				fmt.Printf("  scp failed for %s (attempt %d/3), retrying...\n", s.Name, attempt)
+				time.Sleep(2 * time.Second)
+			}
+		}
+		if scpErr != nil {
+			fmt.Printf("  scp failed for %s after 3 attempts: %v\n", s.Name, scpErr)
 			continue
 		}
 
